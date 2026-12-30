@@ -66,9 +66,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 
 | 参数 | 默认 | 说明 |
 | --- | --- | --- |
-| `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：在 Pod/Secret/HTTPRoute 零信任 VAP 与 `PodMutator` 中启用针对 `DevBox` 属主资源的定向最小放行（自身 `<box>-rootdisk`/`-docker`/`-hostkey`、9 个 PSS Baseline capabilities、`net.ipv4.ping_group_range`、`devbox-init` 平台 initContainer、`docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` NRI 注解、`DevBoxCommit` helper Job 与单级 `<port>-<box>-<ns>-<hash>.<domain>` 路由）并保持 `devbox-system` **不进入**全局 `trustedServiceAccountPrefixes`（消除 confused-deputy 风险，无需维护与 DevBox CRD 字段耦合的 CR VAP）；同时渲染 DevBox 聚合 RBAC（含 `devboxcommits`/`devboxoperations`/`devboxtemplates`）、Webhook 对 `devboxes` 的只读权限、向默认 `trustedControllerNamespaces` 加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` 与 `--enabled-integrations`。DevBox 采用开源薄 Operator 风格，租户网络隔离、租户 RBAC、NRI 准入策略、镜像仓库白名单与共享 HTTP Gateway 均由 Workspace 统一承担（在 `platform.config.network.globalIngressAllowNamespaces` 放行 `devbox-system`/`sshgw-system`、`platform.config.gateway` 配置共享网关、`platform.config.ingress`/`allowedEgressNamespaces` 放行内网镜像仓库） |
-| `integrations.training.enabled` | `false` | **已废弃（计划于 `v0.30` 移除）**：推荐改用 `admissionPolicy.extraTrustedControllerNamespaces: ["training-system"]` + `rbac.extraAggregatedRoles`（见 `presets/scclabs-ecosystem-values.yaml`）。本开关保留一个版本以兼容旧版 `training.scclabs.dev/instance-type` 标签归一化，开启时在 `NOTES.txt` 输出废弃告警 |
-| `integrations.inference.enabled` | `false` | 按需启用 SCCLabs Inference（`inference.scclabs.dev`: `InferenceDeployment`）集成（下游按需渲染 `LeaderWorkerSet` 或 `HTTPRoute` 时可同步开启 `integrations.lws.enabled=true` 与 `integrations.gatewayAPI.enabled=true`）：渲染聚合 RBAC（`edit`/`view`/`runner`/`agent-runner`，含 `/status` 只读）、向默认 `trustedControllerNamespaces` 加入 `inference-system`（保持不进入 `trustedServiceAccountPrefixes`，保留 confused-deputy 防护，确保其创建的 `Deployment`/`LeaderWorkerSet` 与子 `Pod` 仍受完整安全、规格与镜像准入校验）、锁定 `inference.scclabs.dev/*` 标签/注解防租户伪造劫持接流、在 `Strict` 规格策略下安全放行纯 CPU Dedicated EPP（`<name>-epp` `Deployment`/`Pod` 与命名空间内 `RoleBinding`，并通过 `namespace-agent-kubeapi` 按 Pod 标签放行访问 `kube-apiserver`）、同时在租户 `ReferenceGrant/workspace-gateway-access` 中追加放行 `inference.networking.k8s.io/InferencePool` 跨命名空间引用，并同步 `platform.config.integrations.inference: true` 与 `--enabled-integrations`。协同部署时建议在 Inference 侧叠加 `charts/inference/values-external-webhook.yaml`（`omitDefaultResources: true`），并通过 `spec.roles[].podLabels` 指定 `workspace.scclabs.dev/instance-type` |
+| `integrations.devbox.enabled` | `false` | 按需启用 DevBox 集成：在 Pod/Secret/HTTPRoute 零信任 VAP 与 `PodMutator` 中启用针对 `DevBox` 属主资源的定向最小放行（自身 `<box>-rootdisk`/`-docker`/`-hostkey`、9 个 PSS Baseline capabilities、`net.ipv4.ping_group_range`、`docker.nri.scclabs.dev/*` 与 `resview.nri.scclabs.dev/*` NRI 注解、`DevBoxCommit` helper Job 与单级 `<port>-<box>-<ns>-<hash>.<domain>` 路由）并保持 `devbox-system` **不进入**全局 `trustedServiceAccountPrefixes`（消除 confused-deputy 风险，无需维护与 DevBox CRD 字段耦合的 CR VAP）；同时渲染 DevBox 聚合 RBAC（含 `devboxcommits`/`devboxoperations`/`devboxtemplates`）、Webhook 对 `devboxes` 的只读权限、向默认 `trustedControllerNamespaces` 加入 `devbox-system`、同步 `platform.config.integrations.devbox: true` 与 `--enabled-integrations`。DevBox 采用开源薄 Operator 风格，租户网络隔离、租户 RBAC、NRI 准入策略、镜像仓库白名单（含 `devbox-init` 镜像统一走 `allowedRegistries`）与共享 HTTP Gateway 均由 Workspace 统一承担（在 `platform.config.network.globalIngressAllowNamespaces` 放行 `devbox-system`/`sshgw-system`、`platform.config.gateway` 配置共享网关、`platform.config.ingress`/`allowedEgressNamespaces` 放行内网镜像仓库） |
+| `integrations.inference.enabled` | `false` | **已废弃（计划于 `v0.31` 移除）**：推荐改用 `rbac.extraAggregatedRoles` + `admissionPolicy.extraTrustedControllerNamespaces` + `admissionPolicy.controllerOwnedMetadataPrefixes` + `admissionPolicy.agentViewHelperNamespaces` + `platform.config.gateway.allowInferencePool`（见 `presets/scclabs-ecosystem-values.yaml`，并在 Inference 侧配置 `omitDefaultResources: true` 与 `epp.serviceAccountName: "ws-agent-view"` 复用受管只读 SA，无需每 Deployment 创建 `RoleBinding`）。本开关保留一个版本向后兼容旧版每 Deployment `RoleBinding` 模式，开启时在 `NOTES.txt` 输出废弃告警 |
 | `integrations.overlayNRI.enabled` | `false` | 按需启用节点 `overlay-nri` 集成：激活 VAP 中的 `overlay.nri.scclabs.dev/*` 保护规则，同步 `platform.config.integrations.overlayNRI: true` |
 | `integrations.juicefsMask.enabled` | `false` | 按需启用 JuiceFS CSI `.config` 掩码集成：在 `secret-policy` 中保护 `workspace-jfs-mask` ConfigMap、为 Webhook 授予 `persistentvolumeclaims`/`storageclasses` 只读 RBAC、自动填充 `platform.config.storage.csiConfigMasks` 默认 JuiceFS 规则 |
 | `integrations.gatewayAPI.enabled` | `false` | 按需启用 Gateway API 租户隔离：要求 `platform.config.gateway.{name,namespace}` 与 `platform.config.ingress.domain` 均非空（否则模板渲染直接 `fail`），渲染 `httproute-policy`（覆盖 `HTTPRoute` 与 `GRPCRoute`，阻断 `auth.scclabs.dev/secret` 引用保留 Secret；启用 DevBox 时定向放行 `devbox-system` 的单级 `<port>-<box>-<ns>-<hash>.<domain>` 域名格式）并同步 `platform.config.integrations.gatewayAPI: true` |
@@ -126,7 +125,6 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `webhook.deployment.dedicated` / `replicas` / `resources` / `pdb` | `false` / `2` / 继承 `manager.resources` / `enabled: false` | 开启后拆分出独立无状态 Webhook Deployment（`--mode=webhook`，独立最小权限只读 ServiceAccount `<fullname>-webhook` + 专用 Metrics Service/ServiceMonitor/NetworkPolicy），Controller 侧切换为 `--mode=controller` |
 | `webhook.hpa.enabled` / `minReplicas` / `maxReplicas` / `targetCPUUtilizationPercentage` | `false` / `2` / `16` / `70` | 为独立 Webhook Deployment 启用 `autoscaling/v2` HPA |
 | `admissionPolicy.enforceDeletionGuard` | `true` | 启用 `workspace-deletion-guard` VAP（禁止含 GC 在内的所有非 Manager 调用方删除 `spec.deletionProtection=true` 的 `Workspace`） |
-| `admissionPolicy.legacyWorkspaceLabelBinding` | `false` | 默认只渲染新标签（`workspace.scclabs.dev/security-policy`）VAP Binding（`_helpers.tpl` 空值回退同为 `false`）；存量过渡集群可显式设 `true` |
 | `admissionPolicy.enforceNamespaceLabelGuard` / `clusterAdminGroups` / `clusterAdminUsers` | `true` / `[system:masters, kubeadm:cluster-admins]` / `[]` | 启用 `namespace-label-guard` VAP，保护 Namespace 上的 `workspace.scclabs.dev/*` 治理标签 |
 | `admissionPolicy.exemptNamespaceSuffixes` | `[]` | 豁免租户 VAP 的命名空间后缀列表（默认空，零耦合；自动同步至 `workspace-platform` `security.exemptNamespaceSuffixes`；生态预设中配置 `["-build"]`） |
 | `admissionPolicy.exemptNamespaceLabelKeys` | `[]` | 豁免租户 VAP 与 `MutatingWebhookConfiguration` 的命名空间标签键列表（默认空，零耦合；生态预设中配置 `["workspace.scclabs.dev/build-for"]`） |
@@ -140,7 +138,8 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `admissionPolicy.extraTrustedControllerNamespaces` | `[]` | 追加的系统工作负载控制器命名空间列表（如 `spark-operator`、`argo-workflows`），自动并入 `trustedControllerNamespaces` 并同步至 VAP 与 `workspace-platform`，无需覆写默认列表 |
 | `admissionPolicy.protectedPVCSuffixes` | `null`（默认 `["-rootdisk", "-docker"]`） | 禁止租户挂载或通过 `dataSource`/`dataSourceRef` 克隆的托管 PVC 名称后缀列表（显式设 `[]` 可关闭默认后缀；开启 `integrations.devbox.enabled=true` 时始终保留 `-rootdisk`/`-docker`），自动同步至 VAP 与 `workspace-platform` |
 | `admissionPolicy.protectedPodAnnotationPrefixes` | `[]` | 额外受保护的 Pod / 核心工作负载注解前缀列表（须以 `/` 结尾，如自定义 NRI/运行时插件注解）；非空时自动激活 `pod-hardening-policy` 与 `workload-hardening-policy` 并同步至 `workspace-platform` |
-| `admissionPolicy.controllerOwnedMetadataPrefixes` | `[]` | 由外部工作负载控制器独占的标签/注解前缀列表（每项含 `prefix` 与非空 `controllerNamespaces`）；自动将 `controllerNamespaces` 并入 `trustedControllerNamespaces`，在 `tenant-policy`、`job-helper-policy` 与 Webhook 中阻止租户伪造/删改并锁定对应控制器创建的 Pod/工作负载（开启 `integrations.inference.enabled=true` 时自动纳入 `inference.scclabs.dev/`） |
+| `admissionPolicy.controllerOwnedMetadataPrefixes` | `[]` | 由外部工作负载控制器独占的标签/注解前缀列表（每项含 `prefix` 与非空 `controllerNamespaces`）；自动将 `controllerNamespaces` 并入 `trustedControllerNamespaces`，在 `tenant-policy`、`job-helper-policy` 与 Webhook 中阻止租户伪造/删改并锁定对应控制器创建的 Pod/工作负载 |
+| `admissionPolicy.agentViewHelperNamespaces` | `[]` | 允许部署纯 CPU 辅助 `Deployment`/`Pod` 并复用受管只读 `ws-agent-view` ServiceAccount 的受信任控制器命名空间列表（如 `["inference-system"]` 用于 Dedicated EPP；严格禁止 `ws-agent-runner`、GPU 与 RDMA），自动并入 `trustedControllerNamespaces` 并在 Pod 上签发 `security.workspace.scclabs.dev/agent-kubeapi=true` |
 | `admissionPolicy.tenantPolicyActions` / `hardeningPolicyActions` | `[Deny]` / `null`（默认 `[Deny]`） | 核心策略与加固策略动作（灰度期可设 `[Warn, Audit]`） |
 | `admissionPolicy.failurePolicy` | `Fail` | VAP 失败策略 |
 | `admissionPolicy.protectedManagedBy` | `["workspace"]` | `secret-policy` 保护的 `app.kubernetes.io/managed-by` 标签值列表（默认零兄弟耦合；`devbox=true` 自动追加 `"devbox"`） |
@@ -156,7 +155,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `registry.harbor.caConfigMap` / `caConfigMapKey` / `insecure` | `""` / `ca.crt` / `false` | 可选 Harbor 自定义根 CA ConfigMap 或跳过 TLS 校验 |
 | `registry.harbor.clusterName` / `projectPrefix` / `publicProject` / `storageQuotaBytes` | `""` / `""` / `public` / `-1` | 多集群共享 Harbor 隔离标识、项目前缀、公共只读项目与默认存储配额 |
 | `registry.harbor.robotTTL` / `rotationGracePeriod` / `rotationThreshold` | `720h` / `10m` / `0.2` | 双槽只读拉取 Robot 生命周期、宽限退役期与主动轮换阈值 |
-| `registry.harbor.pullSecretName` / `adoptLegacySecret` | `workspace-registry-pull` / `false` | 租户拉取 Secret 名与可选旧版 `imgbuild` Secret 接管开关（开启时自动将 `imgbuild` 并入 `protectedManagedBy`） |
+| `registry.harbor.pullSecretName` | `workspace-registry-pull` | 租户拉取 Secret 名 |
 | `registry.harbor.qps` / `burst` | `20` / `40` | Harbor 出站 HTTP 令牌桶限流参数（配合 5 次连续失败 / 30s 熔断器） |
 
 ### 内置聚合角色与扩展机制
@@ -208,7 +207,7 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 | `--harbor-url` / `--harbor-ca-file` / `--harbor-insecure` | `""` / `""` / `false` | 可选 Harbor v2 HTTPS 基地址、CA 文件与 TLS 跳过开关（凭据通过 `HARBOR_USERNAME` / `HARBOR_PASSWORD` 环境变量注入） |
 | `--harbor-cluster-name` / `--harbor-project-prefix` / `--harbor-public-project` / `--harbor-storage-quota-bytes` | `""` / `""` / `public` / `-1` | Harbor 多集群隔离标识、项目前缀、公共只读项目与默认配额 |
 | `--harbor-robot-ttl` / `--harbor-rotation-grace-period` / `--harbor-rotation-threshold` | `720h` / `10m` / `0.2` | Harbor 双槽只读拉取 Robot TTL、宽限退役期与主动轮换阈值 |
-| `--harbor-pull-secret-name` / `--harbor-adopt-legacy-secret` | `workspace-registry-pull` / `false` | 租户拉取 Secret 名与旧版 `imgbuild` Secret 接管开关 |
+| `--harbor-pull-secret-name` | `workspace-registry-pull` | 租户拉取 Secret 名 |
 | `--harbor-qps` / `--harbor-burst` | `20` / `40` | Harbor 出站 HTTP 限流 QPS 与 Burst |
 
 环境变量 `WORKSPACE_NAMESPACE` 指定平台 ConfigMap 与 Operator 所在命名空间，默认 `workspace-system`（Chart 自动设为 release 命名空间）；`GOMEMLIMIT` 默认由 Chart 设为 `440MiB`。
@@ -221,7 +220,6 @@ docker buildx build --platform linux/amd64 -t ghcr.io/scclabs/workspace:<tag> --
 namespacePrefix: ""               # Workspace 与 Namespace 名前缀，空表示 1:1
 integrations:                     # 由 Chart 按 integrations.* 自动同步
   devbox: false
-  training: false
   inference: false
   overlayNRI: false
   gatewayAPI: false
@@ -240,6 +238,7 @@ security:
     - "-docker"
   protectedPodAnnotationPrefixes: [] # 可选：额外禁止租户伪造/篡改的 Pod/工作负载注解前缀（须以 '/' 结尾）
   controllerOwnedMetadataPrefixes: [] # 可选：外部控制器独占元数据前缀（字段：prefix、controllerNamespaces）
+  agentViewHelperNamespaces: []   # 可选：允许部署纯 CPU ws-agent-view 辅助 Deployment/Pod 的受信任控制器命名空间列表
   blockedSharedSecretNames: []    # Chart 自动追加 webhook / metrics 证书与 Harbor 管理员 Secret 名
 compute:
   defaultHotSpareNodes: 1         # 有保底承诺时默认预留的 N+1 热备节点数（纯 spot 无保底时自动为 0）
@@ -263,6 +262,7 @@ gateway:
   namespace: ""                   # 可选（启用 integrations.gatewayAPI 时必填）
   dedicatedWorkspaceLabel: ""     # Dedicated 模式下匹配目标 Workspace 网关 Pod 的标签键
   dedicatedNamespaceLabel: ""     # Dedicated 模式下限制仅允许对应命名空间网关访问的标签键
+  allowInferencePool: false       # 可选：在租户 ReferenceGrant 中追加放行上游 GAIE inference.networking.k8s.io/InferencePool
 gpu:
   resourceNames: []               # 可选：额外识别的多厂商 GPU 扩展资源名，如 ["amd.com/gpu", "huawei.com/Ascend910"]
   vendorRules: []                 # 可选：多厂商加速卡隔离与 RuntimeClass 映射规则（字段：resourcePrefix/migResourcePrefix/runtimeClassName/voidIsolationEnvs/forbiddenEnvKeys）
@@ -352,9 +352,9 @@ podSecurity:
 - **`defaultQuota` 零值警告**：省略字段表示不限制，显式设置为 `0` 会向 `ResourceQuota` 写入 `"0"` 从而阻止租户创建任何该类型资源。
 - **双栈原生 `NetworkPolicy` IPv6 兜底激活**：默认 `defaultEgressDenyCIDRs` 已包含 IPv6 IMDS/link-local 地址（`fd00:ec2::254/128`、`fe80::/10`）。
 - **`sharedResources.secrets` 源 Secret 安全校验**：所有镜像源 Secret（默认读取平台命名空间，亦可显式指定其他非保留源命名空间并配合 `sync.secrets.enabled=true`）均须携带 `workspace.scclabs.dev/shareable: "true"`；敏感类型、平台标签 Secret 与 `security.blockedSharedSecretNames`（自动纳入 Webhook 与 Metrics 证书 Secret）始终禁止镜像。
-- **废弃配置迁移时间表（`v0.30` / `v1alpha2`）**：
-  - 平台配置顶层 `defaultHotSpareNodes`（改用 `compute.defaultHotSpareNodes`）与 `network.sandboxNamespace`（改用 `network.globalIngressAllowNamespaces`）已废弃并计划于 `v0.30` 移除，`kubectl ws doctor` 会输出迁移提示；
-  - Helm 参数 `rbac.platformClient.accountsNamespace`（改用 `identity.accountsNamespace`）、`admissionPolicy.legacyWorkspaceLabelBinding`、`registry.harbor.adoptLegacySecret`、`integrations.training.enabled`（改用 `admissionPolicy.extraTrustedControllerNamespaces` + `rbac.extraAggregatedRoles`）已废弃并在开启时于 `NOTES.txt` 输出告警；
+- **废弃配置迁移时间表（`v0.31` / `v1alpha2`）**：
+  - `v0.30` 已正式移除：`integrations.training.enabled`、`registry.harbor.adoptLegacySecret`、`rbac.platformClient.accountsNamespace`、`admissionPolicy.legacyWorkspaceLabelBinding`、`platform.config.defaultHotSpareNodes`（顶层）与 `platform.config.network.sandboxNamespace`；
+  - Helm 参数 `integrations.inference.enabled` 已废弃（改用 `rbac.extraAggregatedRoles` + `admissionPolicy.{extraTrustedControllerNamespaces,controllerOwnedMetadataPrefixes,agentViewHelperNamespaces}` + `platform.config.gateway.allowInferencePool`），计划于 `v0.31` 移除并在开启时于 `NOTES.txt` 输出告警；
   - `Workspace.spec.trashRetention` 与 `WorkspaceTemplateRef.syncPolicy` 计划于 `v1alpha2` 移除。
 
 ## 内部生态协同（`presets/scclabs-ecosystem-values.yaml`）

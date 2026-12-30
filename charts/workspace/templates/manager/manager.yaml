@@ -118,7 +118,6 @@
 {{-   $harborBurst = $harbor.burst }}
 {{- end }}
 {{- $harborPullSecretName := include "workspace.registryPullSecretName" . }}
-{{- $harborAdoptLegacy := eq (include "workspace.registryAdoptLegacySecret" .) "true" }}
 {{- if $registryActive }}
 {{-   if eq $harborURL "" }}
 {{-     fail "registry.harbor.url is required when registry.enabled=true" }}
@@ -313,9 +312,6 @@ spec:
         - --harbor-rotation-grace-period={{ $harbor.rotationGracePeriod | default "10m" }}
         - --harbor-rotation-threshold={{ $harborRotationThreshold }}
         - --harbor-pull-secret-name={{ $harborPullSecretName }}
-        {{- if $harborAdoptLegacy }}
-        - --harbor-adopt-legacy-secret=true
-        {{- end }}
         - --harbor-qps={{ $harborQPS }}
         - --harbor-burst={{ $harborBurst }}
         {{- end }}

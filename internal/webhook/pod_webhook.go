@@ -424,7 +424,8 @@ func (m *PodMutator) handle(ctx context.Context, req admission.Request) (admissi
 	if stampKueueAdmittedAnnotation(pod, kueueAdmittedInfo) {
 		changed = true
 	}
-	agentRunner, agentChanged, agentDeny := applyPodAgentAccessLabels(req, pod, nsName, nsInfo, pctx.trusted, pctx.isDevBoxPod)
+	agentViewHelper := isAgentViewHelperPod(pod, req.UserInfo.Username, cfg)
+	agentRunner, agentChanged, agentDeny := applyPodAgentAccessLabels(req, pod, nsName, nsInfo, pctx.trusted, pctx.isDevBoxPod, agentViewHelper)
 	if agentDeny != "" {
 		return admission.Denied(agentDeny), reasonSecurityGuard
 	}
@@ -566,7 +567,7 @@ func (m *PodMutator) resolvePodInferenceEPP(
 	cfg *platform.Config,
 	changed *bool,
 ) (bool, string, error) {
-	if !isInferenceEPPPod(pod, username, cfg, m.EnabledIntegrations) {
+	if !isInferenceEPPPod(pod, username, cfg, m.EnabledIntegrations) && !isAgentViewHelperPod(pod, username, cfg) {
 		return false, defaultIT, nil
 	}
 	if err := validateInferenceEPPPodSpec(&pod.Spec, rdmaRequested, cfg); err != nil {
@@ -900,9 +901,12 @@ func applyPodAgentAccessLabels(
 	nsInfo *admissionNamespaceInfo,
 	trusted bool,
 	isDevBoxPod bool,
+	isAgentViewHelper bool,
 ) (agentRunner, changed bool, denyMsg string) {
-	if (trusted || isDevBoxPod) && naming.IsManagedAgentSAName(pod.Spec.ServiceAccountName) {
-		if nsInfo.hasWorkspaceCR && !agentSAAllowedForMode(pod.Spec.ServiceAccountName, nsInfo.agentAccessMode) {
+	isAgentViewHelperSA := isAgentViewHelper && pod.Spec.ServiceAccountName == naming.ServiceAccountAgentView
+	if (trusted || isDevBoxPod || isAgentViewHelperSA) &&
+		naming.IsManagedAgentSAName(pod.Spec.ServiceAccountName) {
+		if !isAgentViewHelperSA && nsInfo.hasWorkspaceCR && !agentSAAllowedForMode(pod.Spec.ServiceAccountName, nsInfo.agentAccessMode) {
 			return false, false, fmt.Sprintf(
 				"ServiceAccount %q is not permitted under Workspace agentAccess.mode=%q",
 				pod.Spec.ServiceAccountName, nsInfo.effectiveAgentAccessMode(),
@@ -1075,7 +1079,8 @@ func validateIncomingPod(
 		return denyMsg, reason
 	}
 	inferenceEPP := isInferenceEPPPod(pod, username, cfg, enabledIntegrations)
-	if denyMsg, reason := validateIncomingPodProtectedMetadata(pod, inferenceEPP, isDevBoxPod, cfg); denyMsg != "" {
+	agentViewHelper := isAgentViewHelperPod(pod, username, cfg)
+	if denyMsg, reason := validateIncomingPodProtectedMetadata(pod, inferenceEPP || agentViewHelper, isDevBoxPod, cfg); denyMsg != "" {
 		return denyMsg, reason
 	}
 	opts := tenantPodValidateOpts{
@@ -1085,6 +1090,7 @@ func validateIncomingPod(
 		isAgentRunner:           !isDevBoxPod && isAgentRunnerCaller(username, namespace),
 		devBoxOwnerName:         devBoxOwnerName,
 		allowOverlayShmEmptyDir: allowOverlayShmEmptyDir,
+		allowAgentViewSA:        agentViewHelper,
 	}
 	if kueueAdmittedInfo != nil {
 		opts.existingPoolTols = kueueAdmittedInfo.poolTolerations

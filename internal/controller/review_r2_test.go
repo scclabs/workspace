@@ -155,7 +155,7 @@ func TestReviewR2_RegistryCleanupGuardsOwnershipAndRecreatesMismatchedSecretType
 			},
 		},
 	}
-	if isManagedRegistryPullSecret(sharedSec, "team-a", "shared-mirror", false) {
+	if isManagedRegistryPullSecret(sharedSec, "team-a") {
 		t.Fatal("shared Secret must never be classified as a managed registry pull Secret")
 	}
 
@@ -183,7 +183,7 @@ func TestReviewR2_RegistryCleanupGuardsOwnershipAndRecreatesMismatchedSecretType
 
 	// Secret with drifted Type=Opaque must be deleted & recreated as dockerconfigjson.
 	dockerCfg := []byte(`{"auths":{"harbor.local":{"username":"robot$a","password":"pw"}}}`)
-	if err := syncManagedPullSecret(ctx, cl, cl, "team-a", "team-a", "workspace-registry-pull", false,
+	if err := syncManagedPullSecret(ctx, cl, cl, "team-a", "team-a", "workspace-registry-pull",
 		map[string]string{naming.LabelManagedBy: naming.ManagedBy, naming.LabelWorkspace: "team-a"},
 		nil, dockerCfg); err != nil {
 		t.Fatalf("syncManagedPullSecret recreate: %v", err)

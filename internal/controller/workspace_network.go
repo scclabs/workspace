@@ -314,6 +314,9 @@ func (r *WorkspaceReconciler) shouldProjectScopedKubeAPIPolicy(
 	if ws.EffectiveAgentAccessMode() != v1.AgentAccessModeDisabled {
 		return true
 	}
+	if cfg != nil && len(cfg.Security.AgentViewHelperNamespaces) > 0 {
+		return true
+	}
 	return r.integrationEnabled("inference") && cfg != nil && cfg.Integrations.Inference
 }
 

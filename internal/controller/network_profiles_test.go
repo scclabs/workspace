@@ -149,6 +149,18 @@ func TestDesiredReferenceGrant(t *testing.T) {
 		t.Fatalf("expected second target kind InferencePool, got %v", inferTo[1])
 	}
 
+	gwAllowPool := cfg.Gateway
+	gwAllowPool.AllowInferencePool = true
+	withAllowPool := &platform.Config{
+		Gateway:      gwAllowPool,
+		Integrations: platform.IntegrationsConfig{GatewayAPI: true, Inference: false},
+	}
+	allowPoolGrant := desiredReferenceGrant("team-a", withAllowPool, ownerLabels(naming.OwnerKindWorkspace))
+	allowPoolTo, _, _ := unstructured.NestedSlice(allowPoolGrant.Object, "spec", "to")
+	if len(allowPoolTo) != 2 {
+		t.Fatalf("expected Service + InferencePool in ReferenceGrant with gateway.allowInferencePool=true, got %v", allowPoolTo)
+	}
+
 	disabled := &platform.Config{
 		Gateway:      cfg.Gateway,
 		Integrations: platform.IntegrationsConfig{GatewayAPI: false},

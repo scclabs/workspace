@@ -18,6 +18,7 @@ package webhook
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"path"
 	"slices"
@@ -46,7 +47,6 @@ const (
 	annBetaDefaultSC         = "storageclass.beta.kubernetes.io/is-default-class"
 	csiMaskDefaultMode       = int32(0444)
 	integrationKeyDevBox     = "devbox"
-	integrationKeyTraining   = "training"
 	integrationKeyInference  = "inference"
 	integrationKeyLWS        = "lws"
 	integrationKeyKubeflow   = "kubeflow"
@@ -178,16 +178,6 @@ func isDevBoxEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) 
 	return true
 }
 
-func isTrainingIntegrationEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
-	if cfg == nil || !cfg.Integrations.Training {
-		return false
-	}
-	if enabledIntegrations != nil && !enabledIntegrations[integrationKeyTraining] {
-		return false
-	}
-	return true
-}
-
 func isInferenceIntegrationEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
 	if cfg == nil || !cfg.Integrations.Inference {
 		return false
@@ -210,12 +200,11 @@ func isLWSEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) boo
 
 func isKubeflowEnabled(cfg *platform.Config, enabledIntegrations map[string]bool) bool {
 	if enabledIntegrations != nil {
-		return enabledIntegrations[integrationKeyKubeflow] || enabledIntegrations[integrationKeyTraining]
+		return enabledIntegrations[integrationKeyKubeflow]
 	}
 	if cfg != nil && cfg.Security.TrustedControllerNamespaces != nil {
 		return slices.Contains(cfg.Security.TrustedControllerNamespaces, "kubeflow") ||
-			slices.Contains(cfg.Security.TrustedControllerNamespaces, "kubeflow-system") ||
-			slices.Contains(cfg.Security.TrustedControllerNamespaces, "training-system")
+			slices.Contains(cfg.Security.TrustedControllerNamespaces, "kubeflow-system")
 	}
 	return true
 }
@@ -280,6 +269,85 @@ func isInferenceEPPPod(
 		return false
 	}
 	if pod.Labels[labelInferenceRole] != inferenceRoleEPP {
+		return false
+	}
+	ref := controllerOwnerRef(pod.OwnerReferences)
+	return ref != nil && ref.Kind == kindReplicaSet
+}
+
+func isCallerInAgentViewHelperNamespaces(username, podNS string, cfg *platform.Config) bool {
+	if cfg == nil || len(cfg.Security.AgentViewHelperNamespaces) == 0 {
+		return false
+	}
+	const prefix = "system:serviceaccount:"
+	if podNS != "" && strings.HasPrefix(username, prefix+podNS+":") {
+		return false
+	}
+	for _, ns := range cfg.Security.AgentViewHelperNamespaces {
+		if ns != "" && strings.HasPrefix(username, prefix+ns+":") {
+			return true
+		}
+	}
+	return false
+}
+
+func templateUsesAgentViewSAOnly(tmpl extractedTemplate) bool {
+	spec := tmpl.podSpec
+	if spec == nil {
+		if len(tmpl.specRaw) == 0 {
+			return false
+		}
+		var parsed corev1.PodSpec
+		if err := json.Unmarshal(tmpl.specRaw, &parsed); err != nil {
+			return false
+		}
+		spec = &parsed
+	}
+	sa := strings.TrimSpace(spec.ServiceAccountName)
+	legacy := strings.TrimSpace(spec.DeprecatedServiceAccount)
+	if legacy != "" && legacy != naming.ServiceAccountAgentView {
+		return false
+	}
+	return sa == naming.ServiceAccountAgentView
+}
+
+// isAgentViewHelperWorkload reports whether env is a Deployment created by a
+// controller in security.agentViewHelperNamespaces (or its deployment-controller
+// ReplicaSet) requesting the read-only ws-agent-view ServiceAccount.
+func isAgentViewHelperWorkload(
+	env *workloadEnvelope,
+	templates []extractedTemplate,
+	username, nsName string,
+	allowedController bool,
+	cfg *platform.Config,
+) bool {
+	if cfg == nil || len(cfg.Security.AgentViewHelperNamespaces) == 0 || env == nil || len(templates) != 1 {
+		return false
+	}
+	if !templateUsesAgentViewSAOnly(templates[0]) {
+		return false
+	}
+	switch env.Kind {
+	case kindDeployment:
+		return isCallerInAgentViewHelperNamespaces(username, nsName, cfg)
+	case kindReplicaSet:
+		return isDeploymentControllerOwnedReplicaSet(env.Kind, username, env.Metadata.OwnerReferences, allowedController)
+	default:
+		return false
+	}
+}
+
+// isAgentViewHelperPod reports whether pod is a ReplicaSet-owned Pod created by
+// replicaset-controller referencing the read-only ws-agent-view ServiceAccount
+// when security.agentViewHelperNamespaces is configured.
+func isAgentViewHelperPod(pod *corev1.Pod, username string, cfg *platform.Config) bool {
+	if cfg == nil || len(cfg.Security.AgentViewHelperNamespaces) == 0 || pod == nil || username != saRSController {
+		return false
+	}
+	if strings.TrimSpace(pod.Spec.ServiceAccountName) != naming.ServiceAccountAgentView {
+		return false
+	}
+	if legacy := strings.TrimSpace(pod.Spec.DeprecatedServiceAccount); legacy != "" && legacy != naming.ServiceAccountAgentView {
 		return false
 	}
 	ref := controllerOwnerRef(pod.OwnerReferences)

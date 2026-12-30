@@ -674,3 +674,211 @@ func depLabelsMapAny(in map[string]string) map[string]any {
 	}
 	return out
 }
+
+func TestAgentViewHelperNamespacesDecoupledEPP(t *testing.T) {
+	s := testScheme(t)
+	ns := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name: "team-infer",
+			Labels: map[string]string{
+				naming.LabelWorkspace:          "team-infer",
+				naming.LabelInstanceTypePolicy: "Strict",
+				naming.LabelWebhookMutate:      "true",
+			},
+		},
+	}
+	ws := &v1.Workspace{
+		ObjectMeta: metav1.ObjectMeta{Name: "team-infer"},
+		Spec: v1.WorkspaceSpec{
+			Namespace: "team-infer",
+			Compute:   &v1.WorkspaceComputeSpec{InstanceTypePolicy: v1.InstanceTypePolicyStrict},
+		},
+	}
+	eppRS := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-epp-rs",
+			Namespace: "team-infer",
+			UID:       types.UID("rs-uid-1"),
+		},
+	}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(ns, ws, eppRS).Build()
+
+	cfgLoader := newPlatformLoaderForTest(t, s, `
+security:
+  controllerOwnedMetadataPrefixes:
+    - prefix: "inference.scclabs.dev/"
+      controllerNamespaces: ["inference-system"]
+  agentViewHelperNamespaces:
+    - inference-system
+`)
+	wm := &WorkloadMutator{Client: c, Config: cfgLoader}
+	pm := &PodMutator{Client: c, Config: cfgLoader, Decoder: admission.NewDecoder(s)}
+
+	inferSA := "system:serviceaccount:inference-system:inference"
+	rsSA := "system:serviceaccount:kube-system:replicaset-controller"
+
+	makeEPPDeploy := func(saName string, gpu bool) []byte {
+		res := map[string]any{"cpu": "200m", "memory": "256Mi"}
+		if gpu {
+			res["nvidia.com/gpu"] = "1"
+		}
+		raw, _ := json.Marshal(map[string]any{
+			"apiVersion": "apps/v1",
+			"kind":       "Deployment",
+			"metadata": map[string]any{
+				"name":      "qwen-epp",
+				"namespace": "team-infer",
+				"labels": map[string]any{
+					"inference.scclabs.dev/deployment": "qwen",
+					"inference.scclabs.dev/role":       "epp",
+				},
+			},
+			"spec": map[string]any{
+				"replicas": 1,
+				"template": map[string]any{
+					"metadata": map[string]any{
+						"labels": map[string]any{
+							"inference.scclabs.dev/deployment": "qwen",
+							"inference.scclabs.dev/role":       "epp",
+						},
+					},
+					"spec": map[string]any{
+						"serviceAccountName": saName,
+						"containers": []any{map[string]any{
+							"name":      "epp",
+							"image":     "harbor.example.com/gaie/epp:v1.5.0",
+							"resources": map[string]any{"requests": res, "limits": res},
+						}},
+					},
+				},
+			},
+		})
+		return raw
+	}
+
+	// 1. CPU-only Deployment from inference-system using ws-agent-view is ALLOWED in Strict mode without integrations.inference.
+	resp := wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-infer",
+			UserInfo:  authnv1.UserInfo{Username: inferSA},
+			Object:    runtime.RawExtension{Raw: makeEPPDeploy(naming.ServiceAccountAgentView, false)},
+		},
+	})
+	if !resp.Allowed {
+		t.Fatalf("expected CPU-only ws-agent-view Deployment from agentViewHelperNamespaces to be allowed, got: %+v", resp.Result)
+	}
+
+	// 2. GPU request on ws-agent-view helper Deployment is DENIED.
+	if respGPU := wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-infer",
+			UserInfo:  authnv1.UserInfo{Username: inferSA},
+			Object:    runtime.RawExtension{Raw: makeEPPDeploy(naming.ServiceAccountAgentView, true)},
+		},
+	}); respGPU.Allowed {
+		t.Fatal("expected GPU request on ws-agent-view helper Deployment to be denied")
+	}
+
+	// 3. ws-agent-runner is NEVER allowed via agentViewHelperNamespaces.
+	if respRunner := wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-infer",
+			UserInfo:  authnv1.UserInfo{Username: inferSA},
+			Object:    runtime.RawExtension{Raw: makeEPPDeploy(naming.ServiceAccountAgentRunner, false)},
+		},
+	}); respRunner.Allowed {
+		t.Fatal("expected ws-agent-runner Deployment from agentViewHelperNamespaces to be denied")
+	}
+
+	// 4. Tenant user cannot mount ws-agent-view on a Deployment.
+	if respTenant := wm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-infer",
+			UserInfo:  authnv1.UserInfo{Username: "alice"},
+			Object:    runtime.RawExtension{Raw: makeEPPDeploy(naming.ServiceAccountAgentView, false)},
+		},
+	}); respTenant.Allowed {
+		t.Fatal("expected tenant Deployment requesting ws-agent-view to be denied")
+	}
+
+	// 5. Child Pod from replicaset-controller using ws-agent-view is ALLOWED and stamped with agent-kubeapi=true.
+	eppPodRaw, _ := json.Marshal(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-epp-abc",
+			Namespace: "team-infer",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "qwen-epp-rs",
+				UID:        "rs-uid-1",
+				Controller: new(true),
+			}},
+		},
+		Spec: corev1.PodSpec{
+			ServiceAccountName: naming.ServiceAccountAgentView,
+			Containers: []corev1.Container{{
+				Name:  "epp",
+				Image: "harbor.example.com/gaie/epp:v1.5.0",
+			}},
+		},
+	})
+	podResp := pm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-infer",
+			UserInfo:  authnv1.UserInfo{Username: rsSA},
+			Object:    runtime.RawExtension{Raw: eppPodRaw},
+		},
+	})
+	if !podResp.Allowed {
+		t.Fatalf("expected CPU-only ws-agent-view Pod from replicaset-controller to be allowed, got: %+v", podResp.Result)
+	}
+	patchedPodBytes := applyAdmissionPatches(t, eppPodRaw, podResp)
+	var patchedPod corev1.Pod
+	if err := json.Unmarshal(patchedPodBytes, &patchedPod); err != nil {
+		t.Fatalf("unmarshal patched EPP pod: %v", err)
+	}
+	if patchedPod.Labels[naming.LabelAgentKubeAPIAccess] != valueTrue {
+		t.Fatalf("expected PodMutator to stamp %s=true on agent-view helper Pod, got labels=%+v",
+			naming.LabelAgentKubeAPIAccess, patchedPod.Labels)
+	}
+
+	// 6. GPU request on ws-agent-view Pod from replicaset-controller is DENIED.
+	gpuPodRaw, _ := json.Marshal(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "qwen-epp-gpu",
+			Namespace: "team-infer",
+			OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: "apps/v1",
+				Kind:       "ReplicaSet",
+				Name:       "qwen-epp-rs",
+				UID:        "rs-uid-1",
+				Controller: new(true),
+			}},
+		},
+		Spec: corev1.PodSpec{
+			ServiceAccountName: naming.ServiceAccountAgentView,
+			Containers: []corev1.Container{{
+				Name:  "epp",
+				Image: "harbor.example.com/gaie/epp:v1.5.0",
+				Resources: corev1.ResourceRequirements{
+					Limits: corev1.ResourceList{corev1.ResourceName("nvidia.com/gpu"): resource.MustParse("1")},
+				},
+			}},
+		},
+	})
+	if gpuPodResp := pm.Handle(context.Background(), admission.Request{
+		AdmissionRequest: admissionv1.AdmissionRequest{
+			Operation: admissionv1.Create,
+			Namespace: "team-infer",
+			UserInfo:  authnv1.UserInfo{Username: rsSA},
+			Object:    runtime.RawExtension{Raw: gpuPodRaw},
+		},
+	}); gpuPodResp.Allowed {
+		t.Fatal("expected GPU ws-agent-view Pod from replicaset-controller to be denied")
+	}
+}

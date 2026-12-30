@@ -115,7 +115,7 @@ func TestCohortProjectionMetricsAndTransitionEvents(t *testing.T) {
 	s := newControllerTestScheme(t)
 	cfgCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
-		Data:       map[string]string{platform.ConfigKey: "defaultHotSpareNodes: 1\n"},
+		Data:       map[string]string{platform.ConfigKey: "compute:\n  defaultHotSpareNodes: 1\n"},
 	}
 	pool := &v1.ResourcePool{
 		ObjectMeta: metav1.ObjectMeta{Name: "elastic-h800-rdma"},
@@ -242,7 +242,7 @@ func TestCohortProjectionBugB1SpotOnlyConfigIgnoresStaleGuarantees(t *testing.T)
 	cfgCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
 		Data: map[string]string{
-			platform.ConfigKey: "defaultHotSpareNodes: 1\ncompute:\n  reservedEnabled: false\n  ondemandEnabled: false\n",
+			platform.ConfigKey: "compute:\n  defaultHotSpareNodes: 1\n  reservedEnabled: false\n  ondemandEnabled: false\n",
 		},
 	}
 	pool := &v1.ResourcePool{

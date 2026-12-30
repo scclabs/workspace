@@ -781,7 +781,7 @@ func TestM12DoctorSplitControlPlaneSharedElasticCQRegistrySimulateAndCapacity(t 
 	topoCM := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
 		Data: map[string]string{
-			platform.ConfigKey: "defaultHotSpareNodes: 0\ncompute:\n  defaultTopologyLevels: [nvidia.com/superpod-su, kubernetes.io/hostname]\n",
+			platform.ConfigKey: "compute:\n  defaultHotSpareNodes: 0\n  defaultTopologyLevels: [nvidia.com/superpod-su, kubernetes.io/hostname]\n",
 		},
 	}
 	nodeA := makeComputeNode("node-a100", "a100", false, 8, true)

@@ -103,7 +103,7 @@ func main() {
 	var omitNodeSlotsInStatus bool
 	var harborURL, harborCAFile, harborClusterName, harborProjectPrefix, harborPublicProject string
 	var harborPullSecretName string
-	var harborInsecure, harborAdoptLegacySecret bool
+	var harborInsecure bool
 	var harborStorageQuotaBytes int64
 	var harborRobotTTL, harborRotationGracePeriod time.Duration
 	var harborRotationThreshold, harborQPS float64
@@ -192,8 +192,6 @@ func main() {
 		"Shared platform public Harbor project granted read-only pull access to tenant pull robots (empty disables).")
 	flag.StringVar(&harborPullSecretName, "harbor-pull-secret-name", naming.DefaultRegistryPullSecretName,
 		"Kubernetes Secret name provisioned in each Workspace namespace for Harbor pull credentials.")
-	flag.BoolVar(&harborAdoptLegacySecret, "harbor-adopt-legacy-secret", false,
-		"Opt in to adopting legacy imgbuild-managed pull Secrets in existing Workspace namespaces.")
 	flag.Int64Var(&harborStorageQuotaBytes, "harbor-storage-quota-bytes", harbor.DefaultStorageQuotaBytes,
 		"Default Harbor project storage quota in bytes (-1 means unlimited).")
 	flag.DurationVar(&harborRobotTTL, "harbor-robot-ttl", harbor.DefaultRobotTTL,
@@ -517,7 +515,6 @@ func main() {
 				ProjectPrefix:       harborProjectPrefix,
 				PublicProject:       harborPublicProject,
 				PullSecretName:      harborPullSecretName,
-				AdoptLegacySecret:   harborAdoptLegacySecret,
 				StorageQuotaBytes:   harborStorageQuotaBytes,
 				RobotTTL:            harborRobotTTL,
 				RotationGracePeriod: harborRotationGracePeriod,
@@ -564,15 +561,14 @@ func main() {
 			}
 			if harborClient != nil {
 				reconcilers["workspace-registry"] = &controller.WorkspaceRegistryReconciler{
-					Client:            mgr.GetClient(),
-					APIReader:         mgr.GetAPIReader(),
-					Config:            cfg,
-					Recorder:          mgr.GetEventRecorder("workspace-registry"),
-					Harbor:            harborClient,
-					PullSecretName:    harborPullSecretName,
-					AdoptLegacySecret: harborAdoptLegacySecret,
-					ShardID:           shardID,
-					ShardCount:        shardCount,
+					Client:         mgr.GetClient(),
+					APIReader:      mgr.GetAPIReader(),
+					Config:         cfg,
+					Recorder:       mgr.GetEventRecorder("workspace-registry"),
+					Harbor:         harborClient,
+					PullSecretName: harborPullSecretName,
+					ShardID:        shardID,
+					ShardCount:     shardCount,
 				}
 			}
 		}

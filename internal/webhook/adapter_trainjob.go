@@ -24,19 +24,8 @@ import (
 )
 
 const (
-	kindTrainTask             = "TrainTask"
-	trainingMetadataPrefix    = "training.scclabs.dev/"
-	labelTrainingInstanceType = trainingMetadataPrefix + "instance-type"
-	trainerAPIVersionPrefix   = "trainer.kubeflow.org/"
+	trainerAPIVersionPrefix = "trainer.kubeflow.org/"
 )
-
-func isTrainTaskOwnedByController(refs []metav1.OwnerReference, allowedController bool) bool {
-	if !allowedController {
-		return false
-	}
-	ref := controllerOwnerRef(refs)
-	return ref != nil && ref.Kind == kindTrainTask && strings.HasPrefix(ref.APIVersion, trainingMetadataPrefix)
-}
 
 func trainJobControllerOwnerRef(refs []metav1.OwnerReference) *metav1.OwnerReference {
 	ref := controllerOwnerRef(refs)
@@ -79,21 +68,9 @@ func (m *WorkloadMutator) inheritTrainJobParentMetadata(
 	env *workloadEnvelope,
 	nsName string,
 	allowedController bool,
-	cfg *platform.Config,
 ) bool {
 	if !allowedController || env == nil || env.Kind != kindJobSet {
 		return false
-	}
-	if isTrainingIntegrationEnabled(cfg, m.EnabledIntegrations) &&
-		isTrainTaskOwnedByController(env.Metadata.OwnerReferences, allowedController) &&
-		instanceTypeFromLabels(env.Metadata.Labels) == "" {
-		if it := strings.TrimSpace(env.Metadata.Labels[labelTrainingInstanceType]); it != "" {
-			if env.Metadata.Labels == nil {
-				env.Metadata.Labels = map[string]string{}
-			}
-			env.Metadata.Labels[naming.LabelInstanceType] = it
-			return true
-		}
 	}
 	ref := trainJobControllerOwnerRef(env.Metadata.OwnerReferences)
 	if ref == nil {
@@ -312,10 +289,6 @@ func (m *WorkloadMutator) mutateTrainJob(ctx context.Context, wctx *workloadMuta
 		return false, false, err
 	}
 	itName := instanceTypeFromLabels(topLabels)
-	if itName == "" && isTrainingIntegrationEnabled(wctx.cfg, m.EnabledIntegrations) &&
-		isTrainTaskOwnedByController(wctx.env.Metadata.OwnerReferences, wctx.allowedController) {
-		itName = strings.TrimSpace(topLabels[labelTrainingInstanceType])
-	}
 	if itName == "" {
 		itName = wctx.defaultIT
 	}

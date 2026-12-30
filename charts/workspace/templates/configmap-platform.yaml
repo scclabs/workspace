@@ -1,5 +1,4 @@
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
-{{- $training := eq (include "workspace.integrationEnabled" (dict "name" "training" "context" .)) "true" }}
 {{- $inference := eq (include "workspace.integrationEnabled" (dict "name" "inference" "context" .)) "true" }}
 {{- $overlayNRI := eq (include "workspace.integrationEnabled" (dict "name" "overlayNRI" "context" .)) "true" }}
 {{- $juicefsMask := eq (include "workspace.integrationEnabled" (dict "name" "juicefsMask" "context" .)) "true" }}
@@ -13,9 +12,6 @@
 {{- $intDefaults := dict }}
 {{- if $devbox }}
 {{-   $_ := set $intDefaults "devbox" true }}
-{{- end }}
-{{- if $training }}
-{{-   $_ := set $intDefaults "training" true }}
 {{- end }}
 {{- if $inference }}
 {{-   $_ := set $intDefaults "inference" true }}
@@ -70,9 +66,6 @@
 {{-   if ne $regExistingSecret "" }}
 {{-     $autoBlocked = append $autoBlocked $regExistingSecret }}
 {{-   end }}
-{{-   if eq (include "workspace.registryAdoptLegacySecret" .) "true" }}
-{{-     $autoBlocked = append $autoBlocked "imgbuild-registry-pull" }}
-{{-   end }}
 {{- end }}
 {{- $sec := $effectiveCfg.security | default dict }}
 {{- /* Sync extraTrustedControllerNamespaces and controllerOwnedMetadataPrefixes[].controllerNamespaces even when user explicitly set platform.config.security.trustedControllerNamespaces. */ -}}
@@ -84,6 +77,12 @@
 {{- $ctrlOwnedMetaRules := (include "workspace.controllerOwnedMetadataRulesData" . | fromJson).items }}
 {{- range $rule := $ctrlOwnedMetaRules }}
 {{-   $extraCtrlNS = concat $extraCtrlNS $rule.controllerNamespaces }}
+{{- end }}
+{{- $agentViewHelperNS := (include "workspace.agentViewHelperNamespacesData" . | fromJson).items }}
+{{- if gt (len $agentViewHelperNS) 0 }}
+{{-   $extraCtrlNS = concat $extraCtrlNS $agentViewHelperNS }}
+{{-   $_ := set $sec "agentViewHelperNamespaces" $agentViewHelperNS }}
+{{-   $_ := set $effectiveCfg "security" $sec }}
 {{- end }}
 {{- if gt (len $extraCtrlNS) 0 }}
 {{-   $curCtrlNS := $sec.trustedControllerNamespaces | default list }}

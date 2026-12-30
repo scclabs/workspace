@@ -35,6 +35,7 @@ import (
 
 	v1 "github.com/scclabs/workspace/api/v1alpha1"
 	"github.com/scclabs/workspace/pkg/naming"
+	"github.com/scclabs/workspace/pkg/platform"
 )
 
 type frozenRoleBindingSnapshot struct {
@@ -57,12 +58,15 @@ func (r *WorkspaceReconciler) ensureDefaultServiceAccount(ctx context.Context, n
 
 // reconcileAgentAccess provisions or revokes managed in-namespace agent ServiceAccounts
 // (ws-agent-view / ws-agent-runner) and their scoped RoleBindings according to
-// ws.Spec.AgentAccess and Workspace expiry access freeze state.
+// ws.Spec.AgentAccess, platform security.agentViewHelperNamespaces, and Workspace
+// expiry access freeze state.
 func (r *WorkspaceReconciler) reconcileAgentAccess(
-	ctx context.Context, ws *v1.Workspace, ns string, accessFrozen bool,
+	ctx context.Context, ws *v1.Workspace, cfg *platform.Config, ns string, accessFrozen bool,
 ) error {
 	mode := ws.EffectiveAgentAccessMode()
-	wantView := mode == v1.AgentAccessModeReadOnly || mode == v1.AgentAccessModeRunner
+	wantViewByPolicy := mode == v1.AgentAccessModeReadOnly || mode == v1.AgentAccessModeRunner
+	wantViewHelper := cfg != nil && len(cfg.Security.AgentViewHelperNamespaces) > 0
+	wantView := wantViewByPolicy || wantViewHelper
 	wantRunner := mode == v1.AgentAccessModeRunner
 
 	if err := r.reconcileOneAgentIdentity(
@@ -70,7 +74,7 @@ func (r *WorkspaceReconciler) reconcileAgentAccess(
 		naming.ServiceAccountAgentView,
 		naming.RoleBindingAgentView,
 		naming.ClusterRoleWorkspaceView,
-		wantView, accessFrozen,
+		wantView, wantViewByPolicy, accessFrozen,
 	); err != nil {
 		return err
 	}
@@ -79,7 +83,7 @@ func (r *WorkspaceReconciler) reconcileAgentAccess(
 		naming.ServiceAccountAgentRunner,
 		naming.RoleBindingAgentRunner,
 		naming.ClusterRoleAgentRunner,
-		wantRunner, accessFrozen,
+		wantRunner, wantRunner, accessFrozen,
 	)
 }
 
@@ -87,7 +91,7 @@ func (r *WorkspaceReconciler) reconcileOneAgentIdentity(
 	ctx context.Context,
 	ws *v1.Workspace,
 	ns, saName, rbName, clusterRoleName string,
-	enabled, accessFrozen bool,
+	enabled, podMountable, accessFrozen bool,
 ) error {
 	if !enabled {
 		if _, err := deleteIfPresentInCache(ctx, r.Client, &rbacv1.RoleBinding{
@@ -100,7 +104,7 @@ func (r *WorkspaceReconciler) reconcileOneAgentIdentity(
 
 	automount := false
 	saLabels := r.workspaceLabels(ws)
-	if !accessFrozen {
+	if podMountable && !accessFrozen {
 		saLabels[naming.LabelPodMountableSA] = valueTrue
 	}
 	wantSA := &corev1.ServiceAccount{

@@ -108,7 +108,7 @@ func simulateKubeObjects() []runtime.Object {
 func simulatePlatformCM() *corev1.ConfigMap {
 	return &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: platform.ConfigMapName, Namespace: platform.DefaultNamespace},
-		Data:       map[string]string{platform.ConfigKey: "defaultHotSpareNodes: 1\n"},
+		Data:       map[string]string{platform.ConfigKey: "compute:\n  defaultHotSpareNodes: 1\n"},
 	}
 }
 

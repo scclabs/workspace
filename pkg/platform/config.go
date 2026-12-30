@@ -96,6 +96,9 @@ type Gateway struct {
 	// DedicatedNamespaceLabel is the Pod label key matching dedicated gateway Pods
 	// for a Namespace (defaults to "gateway.scclabs.dev/namespace").
 	DedicatedNamespaceLabel string `json:"dedicatedNamespaceLabel,omitempty"`
+	// AllowInferencePool adds upstream Gateway API Inference Extension
+	// (inference.networking.k8s.io/InferencePool) to tenant ReferenceGrants.
+	AllowInferencePool bool `json:"allowInferencePool,omitempty"`
 }
 
 // Enabled reports whether a gateway is configured.
@@ -338,11 +341,8 @@ type Network struct {
 	// DNSNamespace runs the cluster DNS, allowed when egress is restricted.
 	DNSNamespace string `json:"dnsNamespace,omitempty"`
 	// GlobalIngressAllowNamespaces lists extra controller/platform namespaces permitted to reach
-	// workspace pods (generalizes the deprecated sandboxNamespace field).
+	// workspace pods.
 	GlobalIngressAllowNamespaces []string `json:"globalIngressAllowNamespaces,omitempty"`
-	// SandboxNamespace optionally names a sandbox controller namespace permitted to reach workspace pods.
-	// Deprecated: prefer network.globalIngressAllowNamespaces.
-	SandboxNamespace string `json:"sandboxNamespace,omitempty"`
 	// ReservedNamespaces lists extra platform or sibling-project namespaces that Workspaces
 	// must never claim or label.
 	ReservedNamespaces []string `json:"reservedNamespaces,omitempty"`
@@ -418,16 +418,13 @@ func (n Network) EffectiveOmitSpecPolicy() string {
 	return NetworkOmitSpecIsolate
 }
 
-// EffectiveGlobalIngressNamespaces merges GlobalIngressAllowNamespaces and legacy SandboxNamespace.
+// EffectiveGlobalIngressNamespaces returns deduplicated GlobalIngressAllowNamespaces.
 func (n Network) EffectiveGlobalIngressNamespaces() []string {
-	out := make([]string, 0, len(n.GlobalIngressAllowNamespaces)+1)
+	out := make([]string, 0, len(n.GlobalIngressAllowNamespaces))
 	for _, ns := range n.GlobalIngressAllowNamespaces {
 		if s := strings.TrimSpace(ns); s != "" && !slices.Contains(out, s) {
 			out = append(out, s)
 		}
-	}
-	if sb := strings.TrimSpace(n.SandboxNamespace); sb != "" && !slices.Contains(out, sb) {
-		out = append(out, sb)
 	}
 	return out
 }
@@ -468,9 +465,9 @@ type StorageConfig struct {
 type IntegrationsConfig struct {
 	// DevBox enables DevBox workload integration.
 	DevBox bool `json:"devbox,omitempty"`
-	// Training enables SCCLabs Training (training.scclabs.dev) workload integration.
-	Training bool `json:"training,omitempty"`
 	// Inference enables SCCLabs Inference (inference.scclabs.dev) serving integration.
+	// Deprecated: prefer declarative values (rbac.extraAggregatedRoles,
+	// controllerOwnedMetadataPrefixes, agentViewHelperNamespaces, gateway.allowInferencePool).
 	Inference bool `json:"inference,omitempty"`
 	// OverlayNRI enables overlay-NRI runtime integration.
 	OverlayNRI bool `json:"overlayNRI,omitempty"`
@@ -565,6 +562,10 @@ type SecurityConfig struct {
 	// ControllerOwnedMetadataPrefixes declares metadata label/annotation prefixes
 	// owned by external workload controllers in trusted controller namespaces.
 	ControllerOwnedMetadataPrefixes []ControllerOwnedMetadataPrefixRule `json:"controllerOwnedMetadataPrefixes,omitempty"`
+	// AgentViewHelperNamespaces lists trusted controller namespaces permitted to deploy
+	// strictly CPU-only helper Deployments/Pods using the read-only ws-agent-view
+	// ServiceAccount (e.g. Dedicated Inference EPP).
+	AgentViewHelperNamespaces []string `json:"agentViewHelperNamespaces,omitempty"`
 }
 
 // EffectiveProtectedManagedBy returns the deduplicated app.kubernetes.io/managed-by values
@@ -941,8 +942,6 @@ type parsedNetworkCache struct {
 type Config struct {
 	// NamespacePrefix is optionally prepended to workspace names (empty for 1:1 naming).
 	NamespacePrefix string `json:"namespacePrefix,omitempty"`
-	// DefaultHotSpareNodes mirrors Compute.DefaultHotSpareNodes for legacy top-level callers.
-	DefaultHotSpareNodes int32 `json:"defaultHotSpareNodes,omitempty"`
 
 	Ingress Ingress `json:"ingress"`
 	Gateway Gateway `json:"gateway,omitzero"`
@@ -1397,8 +1396,7 @@ type configAlias Config
 
 type rawConfig struct {
 	configAlias
-	RawDefaultHotSpareNodes *int32           `json:"defaultHotSpareNodes,omitempty"`
-	RawCompute              rawComputeConfig `json:"compute,omitzero"`
+	RawCompute rawComputeConfig `json:"compute,omitzero"`
 }
 
 // Parse parses YAML in a single pass, applies defaults, validates all fields
@@ -1428,7 +1426,7 @@ func parseYAML(data []byte, strict bool) (*Config, error) {
 	c := (*Config)(&raw.configAlias)
 	c.Compute = ComputeConfig(raw.RawCompute.computeConfigAlias)
 
-	if err := applyHotSpareDefault(c, raw.RawCompute.RawDefaultHotSpareNodes, raw.RawDefaultHotSpareNodes); err != nil {
+	if err := applyHotSpareDefault(c, raw.RawCompute.RawDefaultHotSpareNodes); err != nil {
 		return nil, err
 	}
 	if err := applyIngressAndGatewayDefaults(&c.Ingress, &c.Gateway); err != nil {
@@ -1473,19 +1471,21 @@ func computeConfigHashes(c *Config, rawData []byte) {
 		ResourcePool  ResourcePoolConfig
 	}{c.GPU, c.InstanceTypes, c.ResourcePool})
 	c.networkHash = hashMarshaled(struct {
-		Network                 Network
-		Ingress                 Ingress
-		Gateway                 Gateway
-		GatewayAPI              bool
-		Inference               bool
-		RoCEPolicyFor           string
-		ExemptNamespaceSuffixes []string
+		Network                   Network
+		Ingress                   Ingress
+		Gateway                   Gateway
+		GatewayAPI                bool
+		Inference                 bool
+		AgentViewHelperNamespaces []string
+		RoCEPolicyFor             string
+		ExemptNamespaceSuffixes   []string
 	}{
 		c.Network,
 		c.Ingress,
 		c.Gateway,
 		c.Integrations.GatewayAPI,
 		c.Integrations.Inference,
+		c.Security.AgentViewHelperNamespaces,
 		c.EffectiveRoCEPolicyFor(),
 		c.Security.ExemptNamespaceSuffixes,
 	})
@@ -1507,24 +1507,15 @@ func computeConfigHashes(c *Config, rawData []byte) {
 	c.computeHash = hashMarshaled(c.Compute)
 }
 
-func applyHotSpareDefault(c *Config, computeVal, topLevelVal *int32) error {
-	switch {
-	case computeVal != nil:
+func applyHotSpareDefault(c *Config, computeVal *int32) error {
+	if computeVal != nil {
 		if *computeVal < 0 {
 			return fmt.Errorf("compute.defaultHotSpareNodes must be >= 0, got %d", *computeVal)
 		}
 		c.Compute.DefaultHotSpareNodes = *computeVal
-		c.DefaultHotSpareNodes = *computeVal
-	case topLevelVal != nil:
-		if *topLevelVal < 0 {
-			return fmt.Errorf("defaultHotSpareNodes must be >= 0, got %d", *topLevelVal)
-		}
-		c.DefaultHotSpareNodes = *topLevelVal
-		c.Compute.DefaultHotSpareNodes = *topLevelVal
-	default:
-		c.Compute.DefaultHotSpareNodes = DefaultHotSpareNodesCount
-		c.DefaultHotSpareNodes = DefaultHotSpareNodesCount
+		return nil
 	}
+	c.Compute.DefaultHotSpareNodes = DefaultHotSpareNodesCount
 	return nil
 }
 
@@ -1619,7 +1610,6 @@ func applyInstanceTypesDefaults(it *InstanceTypes, extraGPUs []string) error {
 }
 
 func applyBaseDefaults(c *Config) {
-	c.Network.SandboxNamespace = strings.TrimSpace(c.Network.SandboxNamespace)
 	if c.Network.DNSNamespace == "" {
 		c.Network.DNSNamespace = "kube-system"
 	}
@@ -1646,15 +1636,16 @@ func applyBaseDefaults(c *Config) {
 		if c.Integrations.DevBox {
 			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "devbox-system")
 		}
-		if c.Integrations.Training {
-			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "training-system")
-		}
 		if c.Integrations.Inference {
 			c.Security.TrustedControllerNamespaces = append(c.Security.TrustedControllerNamespaces, "inference-system")
 		}
 		c.Security.TrustedControllerNamespaces = appendUniqueStrings(
 			c.Security.TrustedControllerNamespaces,
 			c.Security.EffectiveControllerOwnedNamespaces(),
+		)
+		c.Security.TrustedControllerNamespaces = appendUniqueStrings(
+			c.Security.TrustedControllerNamespaces,
+			c.Security.AgentViewHelperNamespaces,
 		)
 	}
 }

@@ -12,6 +12,7 @@
 {{- $protectedMetaPrefixesCEL := include "workspace.protectedMetadataPrefixesCEL" . }}
 {{- $protectedPVCSuffixesCEL := include "workspace.protectedPVCSuffixesCEL" . }}
 {{- $ctrlOwnedMetaPrefixesCEL := include "workspace.controllerOwnedMetadataPrefixesCEL" . }}
+{{- $agentViewHelperNSCEL := include "workspace.agentViewHelperNamespacesCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
 Prevents non-trusted callers from creating or updating core Kubernetes
@@ -110,6 +111,15 @@ spec:
       !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
       !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.accountsNamespace" . }}:') &&
       !request.userInfo.username.startsWith('system:serviceaccount:{{ include "workspace.managersNamespace" . }}:')
+  {{- if $agentViewHelperNSCEL }}
+  - name: isAgentViewHelperDeployment
+    expression: >-
+      object.kind == 'Deployment' &&
+      [{{ $agentViewHelperNSCEL }}].exists(ns, request.userInfo.username.startsWith('system:serviceaccount:' + ns + ':')) &&
+      !request.userInfo.username.startsWith('system:serviceaccount:' + object.metadata.namespace + ':') &&
+      has(variables.podTemplate.spec) &&
+      variables.podTemplate.spec.?serviceAccountName.orValue('') == 'ws-agent-view'
+  {{- end }}
   - name: isProtectedWorkload
     expression: >-
       variables.isUpdate && (
@@ -274,7 +284,10 @@ spec:
   - expression: >-
       (!has(variables.podTemplate.spec) || (
         (!has(variables.podTemplate.spec.serviceAccountName) ||
-         !(variables.podTemplate.spec.serviceAccountName in ['ws-agent-view', 'ws-agent-runner']))
+         !(variables.podTemplate.spec.serviceAccountName in ['ws-agent-view', 'ws-agent-runner'])
+         {{- if $agentViewHelperNSCEL }} ||
+         variables.isAgentViewHelperDeployment
+         {{- end }})
         {{- if $protectedPVCSuffixesCEL }} &&
         (!has(variables.podTemplate.spec.volumes) ||
          variables.podTemplate.spec.volumes.all(v,

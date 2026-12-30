@@ -195,6 +195,14 @@ func validateSecurityConfig(s *SecurityConfig) error {
 			}
 		}
 	}
+	if err := validateDNSLabelSlice("security.agentViewHelperNamespaces", s.AgentViewHelperNamespaces); err != nil {
+		return err
+	}
+	for i, ns := range s.AgentViewHelperNamespaces {
+		if ns == naming.AccountsNamespace || ns == naming.ManagersNamespace {
+			return fmt.Errorf("security.agentViewHelperNamespaces[%d] %q: must not reference identity namespace", i, ns)
+		}
+	}
 	return nil
 }
 
@@ -585,12 +593,6 @@ func validateNetworkConfig(n *Network) error {
 		n.DNSNamespace = strings.TrimSpace(n.DNSNamespace)
 		if errs := validation.IsDNS1123Label(n.DNSNamespace); len(errs) > 0 {
 			return fmt.Errorf("network.dnsNamespace %q: %s", n.DNSNamespace, errs[0])
-		}
-	}
-	if n.SandboxNamespace != "" {
-		n.SandboxNamespace = strings.TrimSpace(n.SandboxNamespace)
-		if errs := validation.IsDNS1123Label(n.SandboxNamespace); len(errs) > 0 {
-			return fmt.Errorf("network.sandboxNamespace %q: %s", n.SandboxNamespace, errs[0])
 		}
 	}
 	if err := validateDNSLabelSlice("network.globalIngressAllowNamespaces", n.GlobalIngressAllowNamespaces); err != nil {

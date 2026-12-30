@@ -19,7 +19,6 @@
 {{- $allowedVoidAccelEnvCEL := include "workspace.allowedVoidAcceleratorEnvCEL" . }}
 {{- $webhookEnabled := eq (include "workspace.webhookEnabled" .) "true" }}
 {{- $webhookFailClosed := and $webhookEnabled (eq (default "Fail" ((.Values.webhook | default dict).failurePolicy)) "Fail") }}
-{{- $legacyWSBinding := eq (include "workspace.legacyWorkspaceLabelBinding" .) "true" }}
 {{- $gpuVendorRules := ((((.Values.platform | default dict).config | default dict).gpu | default dict).vendorRules | default list) }}
 {{- $rdmaResCEL := include "workspace.rdmaResourcesCEL" . }}
 {{- $exemptNS := include "workspace.exemptNamespaceConditionCEL" . }}
@@ -27,6 +26,7 @@
 {{- $requireKueueStandalone := eq (include "workspace.requireKueueOnStandalonePods" .) "true" }}
 {{- $devbox := eq (include "workspace.integrationEnabled" (dict "name" "devbox" "context" .)) "true" }}
 {{- $inference := eq (include "workspace.integrationEnabled" (dict "name" "inference" "context" .)) "true" }}
+{{- $agentViewHelperNSCEL := include "workspace.agentViewHelperNamespacesCEL" . }}
 {{- $tenantActions := $adm.tenantPolicyActions | default (list "Deny") }}
 {{- /*
 Zero-trust Pod-level multi-tenant security policy on v1/Pod (including
@@ -157,12 +157,8 @@ spec:
   {{- if $webhookFailClosed }}
   - name: nsWebhookMutated
     expression: >-
-      has(namespaceObject.metadata.labels) && (
-        namespaceObject.metadata.labels[?'workspace.scclabs.dev/webhook-mutate'].orValue('') == 'true'
-        {{- if $legacyWSBinding }} ||
-        (!('workspace.scclabs.dev/webhook-mutate' in namespaceObject.metadata.labels) &&
-         'workspace.scclabs.dev/name' in namespaceObject.metadata.labels)
-        {{- end }})
+      has(namespaceObject.metadata.labels) &&
+      namespaceObject.metadata.labels[?'workspace.scclabs.dev/webhook-mutate'].orValue('') == 'true'
   {{- end }}
   {{- if $kueueEnabled }}
   {{-   if $webhookFailClosed }}
@@ -343,6 +339,18 @@ spec:
       !variables.hasRDMADeviceResource &&
       !variables.rdmaRequested
   {{- end }}
+  {{- if $agentViewHelperNSCEL }}
+  - name: isAgentViewHelperPod
+    expression: >-
+      request.userInfo.username == 'system:serviceaccount:kube-system:replicaset-controller' &&
+      object.spec.?serviceAccountName.orValue('') == 'ws-agent-view' &&
+      has(object.metadata.ownerReferences) &&
+      object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller && o.kind == 'ReplicaSet') &&
+      !variables.hasGPURequest &&
+      !variables.hasForbiddenMIGResource &&
+      !variables.hasRDMADeviceResource &&
+      !variables.rdmaRequested
+  {{- end }}
   - name: blockedSecretVolumeNames
     expression: >-
       has(object.spec.volumes)
@@ -470,6 +478,9 @@ spec:
       {{- if $inference }}
       variables.isInferenceEPPPod ||
       {{- end }}
+      {{- if $agentViewHelperNSCEL }}
+      variables.isAgentViewHelperPod ||
+      {{- end }}
       variables.instanceTypeOptional ||
       variables.hasInstanceType ||
       !(variables.isCreate || variables.hadInstanceType)
@@ -562,6 +573,9 @@ spec:
         {{- if $devbox }}
         variables.isDevBoxPod ||
         {{- end }}
+        {{- if $agentViewHelperNSCEL }}
+        variables.isAgentViewHelperPod ||
+        {{- end }}
         !has(object.spec.serviceAccountName) ||
         !(object.spec.serviceAccountName in ['ws-agent-view', 'ws-agent-runner']))
     message: "hostNetwork, hostPID, hostIPC, hostUsers=false, Unconfined seccomp/AppArmor, SELinux, sysctls, reserved managed PVCs/ServiceAccounts, non-allowlisted volume types, and emptyDir medium=Memory without a positive sizeLimit are forbidden in Workspace namespaces"
@@ -650,7 +664,7 @@ spec:
              !(variables.isVerifiedPlatformPod && k == 'security.workspace.scclabs.dev/trusted-workload'))) &&
            {{- end }}
            (variables.isVerifiedPlatformPod || (
-             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and (or $inference $devbox) $webhookFailClosed }} && !(variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi' && ({{ if $inference }}variables.isInferenceEPPPod{{ end }}{{ if and $inference $devbox }} || {{ end }}{{ if $devbox }}variables.isDevBoxPod{{ end }})){{- end }}){{- if $ctrlOwnedMetaPrefixesCEL }} || (!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
+             !(has(object.metadata.labels) && object.metadata.labels.exists(k, k == 'workspace.scclabs.dev/workload-role' || (k == 'workspace.scclabs.dev/queue-class' && !variables.hasParentWorkloadOwner{{- if $kueueEnabled }} && !variables.isKueueController{{- end }}) || [{{ $cniPrefixesCEL }}].exists(p, k.startsWith(p)) || (k.startsWith('security.workspace.scclabs.dev/'){{- if and (or $inference $devbox $agentViewHelperNSCEL) $webhookFailClosed }} && !(variables.nsWebhookMutated && k == 'security.workspace.scclabs.dev/agent-kubeapi' && ({{- $kubeapiAllow := list -}}{{- if $inference }}{{- $kubeapiAllow = append $kubeapiAllow "variables.isInferenceEPPPod" -}}{{- end }}{{- if $agentViewHelperNSCEL }}{{- $kubeapiAllow = append $kubeapiAllow "variables.isAgentViewHelperPod" -}}{{- end }}{{- if $devbox }}{{- $kubeapiAllow = append $kubeapiAllow "variables.isDevBoxPod" -}}{{- end }}{{- join " || " $kubeapiAllow }})){{- end }}){{- if $ctrlOwnedMetaPrefixesCEL }} || (!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{- end }}{{- if $protectedMetaPrefixesCEL }} || [{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{- end }}))
              {{- if or $protectedMetaPrefixesCEL $ctrlOwnedMetaPrefixesCEL }} &&
              !(has(object.metadata.annotations) && object.metadata.annotations.exists(k, {{ if $ctrlOwnedMetaPrefixesCEL }}(!variables.isSystemController && [{{ $ctrlOwnedMetaPrefixesCEL }}].exists(p, k.startsWith(p))){{ if $protectedMetaPrefixesCEL }} || {{ end }}{{ end }}{{ if $protectedMetaPrefixesCEL }}[{{ $protectedMetaPrefixesCEL }}].exists(p, k.startsWith(p)){{ end }}))
              {{- end }})) &&
